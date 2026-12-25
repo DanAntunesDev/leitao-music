@@ -1,6 +1,7 @@
 import type {
-  AuthState, BridgeApi, LibraryItem, NowPlaying, OpenPayload, QueueContext, Side, Tab, TrackItem, VPos,
+  AuthState, BridgeApi, LibraryItem, Liked, NowPlaying, OpenPayload, Player, PlayRequest, QueueContext, Side, Tab, TrackItem, VPos,
 } from '../main/shared';
+import type { ShortcutId } from '../main/shortcuts';
 
 declare global {
   interface Window { leitao: BridgeApi }
@@ -20,12 +21,19 @@ const head = $('#album-head');
 const headName = $('#album-head .name');
 const tracksBox = $('#tracks');
 const tracksInner = $('#tracks-inner');
-const scrollBar = $('#scroll');
-const scrollThumb = $('#scroll i');
 const npBox = $('#np');
 const npText = $('.np-text');
-const hSelect = $('.h-select');
-const hCancel = $('.h-cancel');
+const npBar = $('#np .bar');
+const npFill = $('#np .bar i');
+const likeBtn = $('#np .like');
+const npTime = $('#np .time');
+const searchEl = $('#search');
+const searchInput = $('#search input') as HTMLInputElement;
+const backdropEl = $('#backdrop');
+const backdropShots = [...backdropEl.querySelectorAll<HTMLElement>('.shot')];
+const setShot = (url: string) => backdropShots.forEach((el) => { el.style.backgroundImage = url; });
+const chooserEl = $('#chooser');
+const chooserOpts = $('#chooser .opts');
 const toastEl = $('#toast');
 const peekEl = $('#peek');
 const peekCap = $('#peek .cap');
@@ -39,12 +47,14 @@ let side: Side = 'left';
 let vpos: VPos = 'center';
 let scale = 1;
 let panelMode = false;
+let box: OpenPayload['box'] = null; // o painel dentro da janela
 let screenH = 1080;
 let auth: AuthState = 'ok';
 let mode: Mode = 'browse';
 let isOpen = false;
 let showQueue = true;
 let showTabs = true;
+let shortcutsOff: ShortcutId[] = [];
 
 let lib: LibraryItem[] = [];               // biblioteca inteira, com `section`
 let queueItems: LibraryItem[] = [];        // anteriores → atual → próximas
@@ -59,8 +69,15 @@ let index = 0;
 let tracks: TrackItem[] = [];
 let tIndex = 0;
 let tracksFor: string | null = null;
+let searchItems: LibraryItem[] = [];
+let searching = false;
+let openItem: LibraryItem | null = null;   // álbum/playlist com a lista de faixas aberta
 
 let np: NowPlaying | null = null;
+
+/** Botões "tocar em": aparecem quando nada está ativo e há mais de um player cadastrado. */
+let chooser: { req: PlayRequest; players: Player[]; i: number } | null = null;
+const PLAYER_LABEL: Record<Player, string> = { spotify: 'Spotify', ytmusic: 'YouTube Music' };
 
 const coverEls = new Map<string, HTMLElement>();
 const labelEls = new Map<string, HTMLElement>();
@@ -70,6 +87,7 @@ const TAB_LABEL: Record<Tab, string> = {
   recent: 'Recentes',
   albums: 'Álbuns',
   playlists: 'Playlists',
+  search: 'Buscar',
   all: 'Biblioteca',
 };
 const CTX_KIND: Record<QueueContext['kind'], string> = {
@@ -83,12 +101,44 @@ let vw = innerWidth;
 let vh = innerHeight;
 
 function measure() {
-  vw = innerWidth;
-  vh = innerHeight;
+  vw = box?.width ?? innerWidth;
+  vh = box?.height ?? innerHeight;
+  Object.assign(root.style, box
+    ? { left: `${box.x}px`, top: `${box.y}px`, width: `${vw}px`, height: `${vh}px` }
+    : { left: '0', top: '0', width: '100%', height: '100%' });
   // mesma fórmula do main (overlayBounds): a escala vem da altura do monitor
   U = scale * Math.min(1.6, Math.max(0.7, (screenH || vh) / 1080));
   C = Math.round(230 * U);
   document.documentElement.style.setProperty('--u', `${U}px`);
+  shapeBackdrop();
+}
+
+/**
+ * O desfoque acompanha só o que está na tela: das abas até a barra de progresso
+ * ou, quando a música troca sozinha, a capa e o nome. Não muda ao rolar.
+ */
+function shapeBackdrop() {
+  const cy = centerY();
+  const all = isOpen && mode !== 'peek';
+  const near = [cy - 190 * U, cy + 190 * U];
+  const [top, bottom] = all ? [Math.min(tabsTop(), near[0]), panelMode ? vh - 32 * U : cy + 390 * U] : near;
+  // até o fim das abas e dos nomes; só o álbum aberto (lista + capa) precisa de mais largura
+  const right = (mode === 'album' ? 700 : 500) * U;
+  const x0 = box?.x ?? 0;
+  const y0 = box?.y ?? 0;
+  const a = x0 + X(60 * U, 0);
+  const b = x0 + X(right, 0);
+  const set = (k: string, inner: number, outer: number) => {
+    backdropEl.style.setProperty(`--${k}1`, `${Math.round(inner)}px`);
+    backdropEl.style.setProperty(`--${k}0`, `${Math.round(outer)}px`);
+  };
+  const fade = 90 * U;
+  const inward = 150 * U; // pra dentro da tela some mais devagar
+  const left = side === 'left';
+  set('t', y0 + top, Math.max(0, y0 + top - fade));
+  set('b', y0 + bottom, Math.min(innerHeight, y0 + bottom + fade));
+  set('l', Math.min(a, b), Math.max(0, Math.min(a, b) - (left ? fade : inward)));
+  set('r', Math.max(a, b), Math.min(innerWidth, Math.max(a, b) + (left ? inward : fade)));
 }
 
 const M = () => Math.round(64 * U); // margem até a borda
@@ -99,6 +149,8 @@ function centerY() {
   if (vpos === 'bottom') return Math.round(vh * 0.62);
   return Math.round(vh * 0.47);
 }
+
+const tabsTop = () => (panelMode ? Math.round(30 * U) : Math.max(Math.round(30 * U), Math.round(centerY() - 1.62 * C)));
 
 /** Converte X do layout "lado esquerdo" para o lado escolhido. */
 const X = (x: number, w: number) => (side === 'left' ? x : vw - x - w);
@@ -120,7 +172,10 @@ function layout() {
   const baseX = m;
   const baseY = cy - C / 2;
 
-  // ---- capas
+  shapeBackdrop();
+
+  // ---- capas e títulos da pilha
+  const lx = baseX + C + Math.round(40 * U);
   items.forEach((it, i) => {
     const el = coverEl(it);
     el.style.width = el.style.height = `${C}px`;
@@ -155,30 +210,24 @@ function layout() {
     el.style.zIndex = String(50 - Math.abs(d));
     el.style.pointerEvents = o > 0.1 && mode !== 'peek' ? 'auto' : 'none';
     el.classList.toggle('dim', d !== 0);
-  });
 
-  // ---- títulos (modo navegação)
-  const lx = baseX + C + Math.round(40 * U);
-  items.forEach((it, i) => {
-    const el = labelEl(it);
-    const d = i - index;
-    const dy = d === 0 ? 0 : d * 0.42 * C;
-    const o = mode !== 'browse' || !isOpen ? 0 : d === 0 ? 1 : Math.abs(d) === 1 ? 0.2 : 0;
-    const h = el.offsetHeight || 60;
-    const w = el.offsetWidth || 300;
-    const slide = mode === 'album' ? -20 * U : 0;
-    const transform = `translate3d(${X(lx + slide, w)}px, ${cy - h / 2 + dy}px, 0)`;
-    if (el.dataset.fresh) {
-      el.style.transition = 'none';
-      el.style.transform = transform;
-      el.style.opacity = '0';
-      void el.offsetWidth;
-      el.style.transition = '';
-      delete el.dataset.fresh;
+    const label = labelEl(it);
+    const labelOpacity = mode === 'browse' && isOpen && Math.abs(d) <= 1 ? o * (d === 0 ? 1 : chooser ? 0 : 0.32) : 0;
+    const labelScale = 0.7 + 0.3 * s;
+    const labelX = lx + (x - baseX) * 0.3;
+    const labelY = y + (C - label.offsetHeight) / 2;
+    const labelTransform = `translate3d(${X(labelX, label.offsetWidth)}px, ${labelY}px, 0) scale(${labelScale})`;
+    if (label.dataset.fresh) {
+      label.style.transition = 'none';
+      label.style.transform = labelTransform;
+      label.style.opacity = '0';
+      void label.offsetWidth;
+      label.style.transition = '';
+      delete label.dataset.fresh;
     }
-    el.style.transform = transform;
-    el.style.opacity = String(o);
-    el.classList.toggle('current', d === 0);
+    label.style.transform = labelTransform;
+    label.style.opacity = String(labelOpacity);
+    label.classList.toggle('current', d === 0 && labelOpacity > 0);
   });
   layoutStatusLabel(lx, cy);
   {
@@ -191,7 +240,7 @@ function layout() {
   // ---- abas + "tocando de"
   {
     const showT = isOpen && mode === 'browse' && auth === 'ok' && tabsAvailable().length > 1;
-    const top = panelMode ? Math.round(30 * U) : Math.max(Math.round(30 * U), Math.round(cy - 1.62 * C));
+    const top = tabsTop();
     const w = tabsEl.offsetWidth || 400;
     tabsEl.style.transform = `translate3d(${X(baseX, w)}px, ${top}px, 0)`;
     tabsEl.style.opacity = showT ? '1' : '0';
@@ -202,6 +251,10 @@ function layout() {
     const ctop = top + (showT ? (tabsEl.offsetHeight || 30) + Math.round(10 * U) : 0);
     ctxEl.style.transform = `translate3d(${X(baseX, cw)}px, ${ctop}px, 0)`;
     ctxEl.style.opacity = showC ? '1' : '0';
+
+    const showS = isOpen && mode === 'browse' && tab === 'search' && auth === 'ok';
+    searchEl.style.transform = `translate3d(${X(baseX, searchEl.offsetWidth)}px, ${ctop}px, 0)`;
+    searchEl.classList.toggle('show', showS);
   }
 
   // ---- álbum aberto: título + lista
@@ -218,25 +271,15 @@ function layout() {
   tracksBox.style.transform = `translate3d(${X(listX, listW)}px, ${listTop}px, 0)`;
   scrollTracks(listH);
 
-  // ---- barra de rolagem (lado oposto, como no vídeo)
-  const trackH = 2.4 * C;
-  const total = mode === 'album' ? tracks.length : items.length;
-  const pos = mode === 'album' ? tIndex : index;
-  const thumbH = total > 1 ? Math.max(0.35 * C, trackH / Math.min(total, 6)) : 0;
-  const ty = total > 1 ? (pos / (total - 1)) * (trackH - thumbH) : 0;
-  scrollBar.style.height = `${trackH}px`;
-  scrollBar.style.transform = `translate3d(${X(vw - 2 * m * 0.45, 2)}px, ${cy - trackH / 2}px, 0)`;
-  scrollBar.style.opacity = isOpen && total > 1 && mode !== 'peek' ? '0.9' : '0';
-  scrollThumb.style.height = `${thumbH}px`;
-  scrollThumb.style.transform = `translateY(${ty}px)`;
+  // ---- "tocar em": embaixo do nome ou, com o álbum aberto, embaixo da capa
+  {
+    const w = chooserEl.offsetWidth;
+    const nameH = labelEls.get(items[index]?.id ?? '')?.offsetHeight ?? 60;
+    const at = mode === 'album' ? { x: coverX, y: baseY + C + 18 * U } : { x: lx, y: cy + nameH / 2 + 14 * U };
+    chooserEl.style.transform = `translate3d(${X(at.x, w)}px, ${at.y}px, 0)`;
+    chooserEl.classList.toggle('show', !!chooser && isOpen && mode !== 'peek');
+  }
 
-  // ---- dicas
-  const cur = items[index];
-  hSelect.textContent = mode === 'album' ? 'Tocar'
-    : auth !== 'ok' ? 'Conectar'
-    : cur?.kind === 'track' ? (cur.offset === 0 ? (np?.isPlaying ? 'Pausar' : 'Tocar') : 'Tocar')
-    : 'Abrir';
-  hCancel.textContent = mode === 'album' ? 'Voltar' : 'Fechar';
 
   // ---- tinta do fundo acompanha o lado
   root.style.setProperty('--tint-x', side === 'left' ? '18%' : '82%');
@@ -245,15 +288,16 @@ function layout() {
 function scrollTracks(listH: number) {
   const rowH = 54 * U;
   const visible = Math.floor(listH / rowH);
-  const maxOff = Math.max(0, tracks.length - visible);
-  const off = Math.min(maxOff, Math.max(0, tIndex - Math.floor(visible / 2)));
-  tracksInner.style.transform = `translateY(${-off * rowH}px)`;
+  // 10 = respiro do topo, 40 = esmaecido de baixo (style.css): a última faixa para acima dele
+  const maxOff = Math.max(0, tracks.length * rowH + (10 + 40) * U - listH);
+  const off = Math.min(maxOff, Math.max(0, tIndex - Math.floor(visible / 2)) * rowH);
+  tracksInner.style.transform = `translateY(${-off}px)`;
 }
 
 // ------------------------------------------------------------------ abas
 function tabsAvailable(): Tab[] {
   if (!showTabs) return ['all'];
-  return [...(showQueue ? (['queue'] as Tab[]) : []), 'recent', 'albums', 'playlists'];
+  return [...(showQueue ? (['queue'] as Tab[]) : []), 'recent', 'albums', 'playlists', 'search'];
 }
 
 function defaultTab(): Tab {
@@ -267,10 +311,22 @@ function renderTabs() {
   if (list.length < 2) return;
   for (const t of list) {
     const b = document.createElement('button');
-    b.className = 'tab' + (t === tab ? ' active' : '');
+    b.className = 'tab';
+    b.dataset.tab = t;
     b.textContent = TAB_LABEL[t];
-    b.addEventListener('click', (e) => { e.stopPropagation(); switchTab(t); });
+    b.addEventListener('click', () => switchTab(t));
     tabsEl.appendChild(b);
+  }
+  updateActiveTab();
+}
+
+tabsEl.addEventListener('click', (e) => e.stopPropagation());
+
+function updateActiveTab() {
+  for (const button of tabsEl.querySelectorAll<HTMLButtonElement>('.tab')) {
+    const active = button.dataset.tab === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
   }
 }
 
@@ -294,6 +350,7 @@ function listFor(t: Tab): LibraryItem[] {
     case 'recent': return uniq(sec('playing', 'recent'));
     case 'albums': return sec('albums');
     case 'playlists': return sec('playlists');
+    case 'search': return searchItems;
     default: return uniq([...sec('playing'), ...sec('recent'), ...sec('albums'), ...sec('playlists')]);
   }
 }
@@ -301,20 +358,24 @@ function listFor(t: Tab): LibraryItem[] {
 function defaultIndex(list: LibraryItem[]) {
   const q = list.findIndex((i) => i.kind === 'track' && i.offset === 0);
   if (q >= 0) return q;
+  // nada tocando: a fila só tem as anteriores, então começa na última que tocou
+  if (list.length && list.every((i) => i.kind === 'track' && (i.offset ?? 0) < 0)) return list.length - 1;
   const p = playingIndexIn(list, np);
   return Math.max(0, p);
 }
 
-function switchTab(t: Tab, animate = true) {
-  if (t === tab && items === listFor(t)) return;
+function switchTab(t: Tab) {
+  if (!isOpen || mode !== 'browse' || t === tab) return;
+  closeChooser();
   tab = t;
-  renderTabs();
-  if (mode === 'album') back();
-  setItems(listFor(t), !animate);
+  updateActiveTab();
+  setItems(listFor(t), false);
   index = defaultIndex(items);
   updateAccent();
-  requestAnimationFrame(() => requestAnimationFrame(layout));
+  layout();
   if (t === 'queue') loadQueue();
+  if (t === 'search') searchInput.focus();
+  else searchInput.blur();
 }
 
 /**
@@ -322,15 +383,18 @@ function switchTab(t: Tab, animate = true) {
  * (mesmo id) só deslizam até a nova posição — é assim que a fila "anda".
  */
 function setItems(list: LibraryItem[], continuity: boolean) {
+  if (!continuity) root.querySelectorAll('.leaving').forEach((el) => el.remove());
   const keep = new Set(list.map((i) => i.id));
   for (const [id, el] of [...coverEls]) {
     if (continuity && keep.has(id)) continue;
-    fadeRemove(el);
+    if (continuity) fadeRemove(el);
+    else el.remove();
     coverEls.delete(id);
   }
   for (const [id, el] of [...labelEls]) {
     if (continuity && keep.has(id)) continue;
-    fadeRemove(el);
+    if (continuity) fadeRemove(el);
+    else el.remove();
     labelEls.delete(id);
   }
   items = list;
@@ -340,6 +404,7 @@ function setItems(list: LibraryItem[], continuity: boolean) {
 function fadeRemove(el: HTMLElement) {
   el.style.opacity = '0';
   el.style.pointerEvents = 'none';
+  el.classList.add('leaving');
   setTimeout(() => el.remove(), 450);
 }
 
@@ -361,8 +426,8 @@ function coverEl(it: LibraryItem) {
   el.addEventListener('click', (e) => {
     e.stopPropagation();
     const i = items.findIndex((x) => x.id === it.id);
-    if (mode !== 'browse' || i < 0) return;
-    if (i === index) select();
+    if (!isOpen || mode === 'peek' || coverEls.get(it.id) !== el || i < 0) return;
+    if (i === index) clickCover();
     else go(i - index);
   });
   deck.appendChild(el);
@@ -389,7 +454,10 @@ function labelEl(it: LibraryItem) {
   (el.querySelector('.t') as HTMLElement).textContent = it.name;
   (el.querySelector('.s span:last-child') as HTMLElement).textContent = it.subtitle;
   (el.querySelector('.eq') as HTMLElement).style.display = isPlayingItem(it, np) ? '' : 'none';
-  el.addEventListener('click', (e) => { e.stopPropagation(); if (items[index]?.id === it.id) select(); });
+  el.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (isOpen && mode === 'browse' && labelEls.get(it.id) === el && items[index]?.id === it.id) openSelected();
+  });
   labels.appendChild(el);
   labelEls.set(it.id, el);
   return el;
@@ -406,6 +474,10 @@ function statusContent(): [string, string, string] | null {
   if (auth === 'no-client-id') return ['Configure o Spotify', 'Precisa de um Client ID do Spotify Developer', 'Configurar'];
   if (auth === 'logged-out') return ['Conecte o Spotify', 'Faça login pra ver sua biblioteca', 'Conectar'];
   if (items.length) return null;
+  if (tab === 'search') {
+    if (searching) return ['Buscando…', searchInput.value.trim(), ''];
+    return searchInput.value.trim() ? ['Nada encontrado', 'Tente outro nome', ''] : ['O que você quer ouvir?', 'Digite uma música, um álbum ou um artista', ''];
+  }
   const loading = tab === 'queue' ? queueLoading : libLoading;
   if (loading) return ['Carregando…', tab === 'queue' ? 'Buscando a fila' : 'Buscando sua biblioteca', ''];
   switch (tab) {
@@ -475,7 +547,71 @@ function refreshRows() {
 }
 
 // ------------------------------------------------------------------ ações
+async function play(req: PlayRequest) {
+  closeChooser();
+  const cover = coverEls.get(items[index]?.id ?? '');
+  if (cover) replay(cover, 'bump');
+  const res = await api.play(req);
+  if (res.choose && isOpen && mode !== 'peek') return openChooser(req, res.choose);
+  if (req.item.kind === 'track') setTimeout(loadQueue, 700);
+}
+
+/** Clique na capa: toca. Álbum e playlist também abrem a lista, pra escolher outra faixa. */
+function clickCover() {
+  if (mode === 'album') { if (openItem) play({ item: openItem }); return; }
+  const it = items[index];
+  if (it && it.kind !== 'track') openList(it);
+  playSelected();
+}
+
+/** Clique no nome: abre a lista sem tocar. Numa faixa da fila, abre o álbum dela. */
+function openSelected() {
+  const it = items[index];
+  if (!it || mode !== 'browse') return;
+  if (it.kind !== 'track') return openList(it);
+  if (!it.album) return;
+  openList({ id: it.album.uri.split(':')[2], uri: it.album.uri, kind: 'album', name: it.album.name, subtitle: '', cover: it.cover });
+}
+
+/** Toca o item selecionado (na faixa que já está tocando, pausa). */
+function playSelected() {
+  const it = items[index];
+  if (!it) return;
+  if (it.kind === 'track' && it.offset === 0 && np?.isPlaying) return api.control('toggle');
+  play({ item: it });
+}
+
+function openChooser(req: PlayRequest, players: Player[]) {
+  chooser = { req, players, i: 0 };
+  chooserOpts.innerHTML = '';
+  players.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.className = 'btn';
+    b.textContent = PLAYER_LABEL[p];
+    b.addEventListener('mouseenter', () => focusChooser(i));
+    b.addEventListener('click', () => play({ ...req, player: p }));
+    chooserOpts.appendChild(b);
+  });
+  focusChooser(0);
+  layout();
+}
+
+function focusChooser(i: number) {
+  if (!chooser) return;
+  chooser.i = (i + chooser.players.length) % chooser.players.length;
+  chooserOpts.querySelectorAll('.btn').forEach((b, n) => b.classList.toggle('focus', n === chooser!.i));
+}
+
+function closeChooser() {
+  if (!chooser) return false;
+  chooser = null;
+  layout();
+  return true;
+}
+chooserEl.addEventListener('click', (e) => e.stopPropagation());
+
 function go(delta: number) {
+  closeChooser();
   if (mode === 'browse') {
     if (!items.length) return;
     const ni = Math.max(0, Math.min(items.length - 1, index + delta));
@@ -498,6 +634,7 @@ function cycleTab(delta: number) {
 }
 
 async function select() {
+  if (chooser) return play({ ...chooser.req, player: chooser.players[chooser.i] });
   if (mode === 'album') return playCurrent();
   if (auth === 'no-client-id') return api.control('setup');
   if (auth === 'logged-out') return api.control('login');
@@ -505,12 +642,14 @@ async function select() {
   if (!it) return;
 
   // faixa da fila: toca direto (atual = play/pause)
-  if (it.kind === 'track') {
-    if (it.offset === 0) return api.control('toggle');
-    await api.playItem(it);
-    setTimeout(loadQueue, 700);
-    return;
-  }
+  if (it.kind === 'track') return playSelected();
+  return openList(it);
+}
+
+async function openList(it: LibraryItem) {
+  closeChooser();
+  searchInput.blur();
+  openItem = it;
 
   mode = 'album';
   root.classList.replace('mode-browse', 'mode-album');
@@ -523,7 +662,7 @@ async function select() {
   requestAnimationFrame(() => head.classList.add('show'));
 
   const list = await api.tracks(it);
-  if (mode !== 'album' || items[index] !== it) return; // usuário saiu nesse meio tempo
+  if (mode !== 'album' || openItem !== it) return; // usuário saiu nesse meio tempo
   tracks = list;
   tracksFor = it.uri;
   const playingIdx = np ? list.findIndex((t) => t.uri === np!.uri) : -1;
@@ -533,22 +672,30 @@ async function select() {
 }
 
 function back() {
+  if (closeChooser()) return;
+  if (mode === 'browse' && tab === 'search') {
+    if (searchInput.value) { searchInput.value = ''; return runSearch(); }
+    return switchTab(defaultTab());
+  }
   if (mode === 'album') {
     mode = 'browse';
+    openItem = null;
     root.classList.replace('mode-album', 'mode-browse');
     head.classList.remove('show');
     tracksInner.querySelectorAll('.row').forEach((r) => r.classList.remove('in'));
     layout();
+    if (tab === 'search') searchInput.focus();
+    if (tab === 'queue') loadQueue(); // a fila pode ter andado com a lista aberta
   } else {
     api.control('close');
   }
 }
 
 async function playCurrent() {
-  const it = items[index];
+  const it = openItem;
   const t = tracks[tIndex];
   if (!it || !t) return;
-  await api.play(it.uri, t.uri);
+  await play({ item: it, track: t });
 }
 
 // ------------------------------------------------------------------ cor da capa → tinta do fundo
@@ -619,11 +766,41 @@ async function loadQueue() {
   queueItems = data.items;
   queueCtx = data.context;
   renderCtx();
-  if (tab !== 'queue') return;
+  if (tab !== 'queue' || mode === 'album') return;
   setItems(queueItems, true);
   index = defaultIndex(items);
   updateAccent();
   setPeekCaption();
+  requestAnimationFrame(() => requestAnimationFrame(layout));
+}
+
+// ------------------------------------------------------------------ busca
+let searchSeq = 0;
+let searchTimer: number | undefined;
+const fold = (t: string) => t.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
+searchInput.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searching = !!searchInput.value.trim();
+  searchTimer = window.setTimeout(runSearch, searching ? 300 : 0);
+  if (!items.length) layout();
+});
+searchEl.addEventListener('click', (e) => e.stopPropagation());
+
+async function runSearch() {
+  const query = searchInput.value.trim();
+  const seq = ++searchSeq;
+  // playlists próprias entram pelo nome: já estão carregadas
+  const own = query ? lib.filter((i) => i.section === 'playlists' && fold(i.name).includes(fold(query))).slice(0, 4) : [];
+  const found = query ? await api.search(query) : [];
+  if (seq !== searchSeq) return; // o usuário continuou digitando
+  searching = false;
+  searchItems = [...found, ...own];
+  if (tab !== 'search' || mode !== 'browse') return;
+  closeChooser();
+  setItems(searchItems, true);
+  index = 0;
+  updateAccent();
   requestAnimationFrame(() => requestAnimationFrame(layout));
 }
 
@@ -642,13 +819,22 @@ function applyPayload(p: OpenPayload) {
   scale = p.scale;
   auth = p.auth;
   panelMode = p.panel;
+  box = p.box;
+  backdropEl.dataset.style = p.backdrop;
   screenH = p.screenH;
   showQueue = p.showQueue;
   showTabs = p.showTabs;
+  shortcutsOff = p.shortcutsOff;
+  setBlurAmount(p.blurAmount);
   root.classList.toggle('panel-mode', p.panel);
   root.classList.toggle('side-left', side === 'left');
   root.classList.toggle('side-right', side === 'right');
   applyBg(p.bg);
+  if (p.blur !== 'keep') {
+    setShot(p.blur ? `url("${p.blur}")` : '');
+    root.classList.toggle('blurred', !!p.blur);
+  }
+  root.classList.toggle('matrix', !!p.bg);
   measure();
 }
 
@@ -661,6 +847,7 @@ api.onOpen((p: OpenPayload) => {
   tracksFor = null;
   tracksInner.innerHTML = '';
   if (auth !== 'ok') clearAll();
+  chooser = null;
   mode = 'browse';
   root.classList.remove('mode-album');
   root.classList.add('mode-browse');
@@ -688,6 +875,9 @@ api.onOpen((p: OpenPayload) => {
     requestAnimationFrame(layout);
   });
 });
+
+const setBlurAmount = (amount: number) => root.style.setProperty('--blur', String(amount));
+api.onBlurAmount(setBlurAmount);
 
 function applyBg(bg: string | null) {
   if (bg === 'keep') return;
@@ -810,11 +1000,13 @@ function removeEls(id: string) {
 
 api.onClose(() => {
   isOpen = false;
+  chooser = null;
   root.classList.remove('open');
   head.classList.remove('show');
   layout();
   setTimeout(() => {
     if (!isOpen) {
+      setShot('');
       bgSoft.style.backgroundImage = bgDots.style.backgroundImage = ''; // libera o print da memória
       if (mode === 'peek') { mode = 'browse'; root.classList.remove('mode-peek', 'peek-minimal'); root.classList.add('mode-browse'); }
       api.closed();
@@ -825,13 +1017,59 @@ api.onClose(() => {
 // ------------------------------------------------------------------ tocando agora
 api.onNowPlaying((n) => setNowPlaying(n));
 
+/** Posição estimada entre uma consulta e outra ao Spotify. */
+const position = () => (np ? Math.min(np.durationMs, np.progressMs + (np.isPlaying ? Date.now() - np.fetchedAt : 0)) : 0);
+const clock = (ms: number) => {
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  return `${h ? `${h}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}` : Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+function renderProgress() {
+  if (!np?.durationMs) return;
+  const p = position();
+  npFill.style.transform = `scaleX(${p / np.durationMs})`;
+  npTime.textContent = `${clock(p)} / ${clock(np.durationMs)}`;
+}
+setInterval(() => { if (isOpen && mode !== 'peek') renderProgress(); }, 500);
+
+function seekTo(ms: number) {
+  if (!np?.durationMs) return;
+  np = { ...np, progressMs: Math.max(0, Math.min(np.durationMs - 1000, ms)), fetchedAt: Date.now() };
+  renderProgress();
+  api.seek(np.progressMs);
+}
+npBox.addEventListener('click', (e) => e.stopPropagation());
+npBar.addEventListener('click', (e) => {
+  const r = npBar.getBoundingClientRect();
+  if (np) seekTo(((e.clientX - r.left) / r.width) * np.durationMs);
+});
+
+let liked: Liked | null = null;
+function renderLike() {
+  const on = !!liked && liked.uri === np?.uri && !!liked.on;
+  likeBtn.setAttribute('aria-pressed', String(on));
+  likeBtn.hidden = !np || !/^spotify:(track|episode):/.test(np.uri);
+}
+api.onLiked((l) => {
+  if (l.on === null && liked?.uri === l.uri) return; // reconsultando: mantém o que já aparece
+  const turnedOn = !!l.on && liked?.uri === l.uri && liked.on === false;
+  liked = l;
+  renderLike();
+  if (turnedOn) replay(likeBtn, 'pop');
+});
+likeBtn.addEventListener('click', () => { likeBtn.blur(); api.toggleLike(); });
+
 function setNowPlaying(n: NowPlaying | null) {
   const trackChanged = n?.uri !== np?.uri;
   const changed = trackChanged || n?.contextUri !== np?.contextUri;
+  const playingChanged = n?.isPlaying !== np?.isPlaying;
   np = n;
   root.classList.toggle('is-playing', !!n?.isPlaying);
   npBox.classList.toggle('show', !!n);
   if (n) npText.textContent = `${n.title} — ${n.artist}`;
+  renderProgress();
+  renderLike();
   if (changed) {
     items.forEach((it) => labelEl(it)); // atualiza os equalizadores
     refreshRows();
@@ -839,35 +1077,73 @@ function setNowPlaying(n: NowPlaying | null) {
   // aberto pelo usuário na aba "Tocando agora": a fila anda junto com a música
   if (trackChanged && isOpen && mode === 'browse' && tab === 'queue') loadQueue();
   if (n && mode === 'peek' && isOpen && changed) setPeekText(n, true);
+  if (isOpen && mode === 'browse' && playingChanged) layout();
+}
+
+/** Sem nada na sessão do Spotify não há o que retomar: toca a selecionada. */
+function togglePlay() {
+  if (np || auth !== 'ok') api.control('toggle');
+  else playSelected();
 }
 
 // ------------------------------------------------------------------ teclado / mouse / gamepad
+/** Qual atalho esta tecla aciona (os ids são os da tela de configurações). */
+function shortcutOf(e: KeyboardEvent): ShortcutId | null {
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl) return e.key.toLowerCase() === 'f' ? 'search' : e.key === ',' || e.code === 'Comma' ? 'settings' : null;
+  switch (e.key) {
+    case 'ArrowUp': case 'ArrowDown': return 'move';
+    case 'PageUp': case 'PageDown': case 'Home': case 'End': return 'jump';
+    case 'ArrowLeft': case 'ArrowRight': return e.shiftKey ? 'seek' : 'prevNext';
+    case 'Tab': return 'tabs';
+    case '1': case '2': case '3': case '4': case '5': return 'tabNumber';
+    case 'Enter': return 'confirm';
+    case 'o': case 'O': return 'openList';
+    case 'Escape': case 'Backspace': return 'back';
+    case 'l': case 'L': return 'like';
+    case '/': return 'search';
+    case ' ': return 'playPause';
+    case 'MediaPlayPause': case 'MediaTrackNext': case 'MediaTrackPrevious': return 'mediaKeys';
+    default: return null;
+  }
+}
+const enabled = (id: ShortcutId) => !shortcutsOff.includes(id);
+/** Digitando na busca, só passam as teclas que navegam pela lista. */
+const WHILE_TYPING = ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Enter', 'Escape', 'Tab'];
+
 addEventListener('keydown', (e) => {
   if (!isOpen || mode === 'peek') return;
-  switch (e.key) {
-    case 'ArrowUp': case 'k': case 'w': go(-1); break;
-    case 'ArrowDown': case 'j': case 's': go(1); break;
-    case 'PageUp': go(-5); break;
-    case 'PageDown': go(5); break;
-    case 'Home': go(-1e6); break;
-    case 'End': go(1e6); break;
-    case 'Tab': cycleTab(e.shiftKey ? -1 : 1); break;
-    case '1': case '2': case '3': case '4': {
+  if (document.activeElement === searchInput && !WHILE_TYPING.includes(e.key) && !e.ctrlKey) return;
+  // na escolha do player, as setas trocam de botão mesmo com o atalho delas desligado
+  if (chooser && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault();
+    return focusChooser(chooser.i + (e.key === 'ArrowRight' ? 1 : -1));
+  }
+  const id = shortcutOf(e);
+  if (!id) return;
+  e.preventDefault();
+  if (!enabled(id)) return;
+  const forward = e.key === 'ArrowRight';
+  switch (id) {
+    case 'move': return go(e.key === 'ArrowDown' ? 1 : -1);
+    case 'jump': return go({ PageUp: -5, PageDown: 5, Home: -1e6, End: 1e6 }[e.key]!);
+    case 'tabs': return cycleTab(e.shiftKey ? -1 : 1);
+    case 'tabNumber': {
       const t = tabsAvailable()[Number(e.key) - 1];
       if (t && mode === 'browse') switchTab(t);
-      break;
+      return;
     }
-    case 'Enter': select(); break;
-    case 'Escape': case 'Backspace': back(); break;
-    case ' ': api.control('toggle'); break;
-    case 'ArrowLeft': api.control(side === 'left' ? 'prev' : 'next'); break;
-    case 'ArrowRight': api.control(side === 'left' ? 'next' : 'prev'); break;
-    case 'MediaPlayPause': api.control('toggle'); break;
-    case 'MediaTrackNext': api.control('next'); break;
-    case 'MediaTrackPrevious': api.control('prev'); break;
-    default: return;
+    case 'confirm': select(); return;
+    case 'openList': return openSelected() as void;
+    case 'back': return back() as void;
+    case 'search': if (mode === 'browse' && auth === 'ok') switchTab('search'); return;
+    case 'playPause': return togglePlay();
+    case 'prevNext': return api.control(forward === (side === 'left') ? 'next' : 'prev');
+    case 'seek': return seekTo(position() + (forward ? 10_000 : -10_000));
+    case 'like': if (!e.repeat) api.toggleLike(); return;
+    case 'mediaKeys': return e.key === 'MediaPlayPause' ? togglePlay() : api.control(e.key === 'MediaTrackNext' ? 'next' : 'prev');
+    case 'settings': return api.control('settings');
   }
-  e.preventDefault();
 });
 
 let wheelAcc = 0;
@@ -884,14 +1160,14 @@ addEventListener('wheel', (e) => {
   }
 }, { passive: true });
 
-// clique no "vazio": volta / fecha
-root.addEventListener('click', () => isOpen && mode !== 'peek' && back());
+// clique fora: fecha
+document.addEventListener('click', () => { if (isOpen && mode !== 'peek') api.control('close'); });
 
 // Gamepad (layout PlayStation/Xbox padrão): cruz/A = selecionar, bola/B = voltar, L1/R1 = abas
 const padState: Record<number, number> = {};
 function pollPad() {
   requestAnimationFrame(pollPad);
-  if (!isOpen || mode === 'peek') return;
+  if (!isOpen || mode === 'peek' || !enabled('gamepad')) return;
   const gp = navigator.getGamepads?.().find(Boolean);
   if (!gp) return;
   const now = performance.now();
@@ -906,11 +1182,13 @@ function pollPad() {
   btn(13, () => go(1), true);
   btn(0, select);
   btn(1, back);
+  btn(2, () => api.toggleLike());
+  btn(3, openSelected);
   btn(4, () => cycleTab(-1));
   btn(5, () => cycleTab(1));
-  btn(14, () => api.control('prev'));
-  btn(15, () => api.control('next'));
-  btn(9, () => api.control('toggle'));
+  btn(14, () => (chooser ? focusChooser(chooser.i - 1) : api.control('prev')));
+  btn(15, () => (chooser ? focusChooser(chooser.i + 1) : api.control('next')));
+  btn(9, togglePlay);
   // analógico esquerdo
   const ay = gp.axes[1] ?? 0;
   if (Math.abs(ay) > 0.6) {

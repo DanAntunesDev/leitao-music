@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { app, net, safeStorage, shell } from 'electron';
 import type { LibraryItem, NowPlaying, QueueContext, QueueData, TrackItem } from "./shared";
@@ -16,6 +17,8 @@ const SCOPES = [
   'playlist-read-private',
   'playlist-read-collaborative',
 ].join(' ');
+// pedida no login, mas quem entrou antes dela continua conectado: só curtir fica esperando
+const LIKE_SCOPE = 'user-library-modify';
 
 interface Tokens {
   access_token: string;
@@ -30,6 +33,7 @@ export class SpotifyError extends Error {
   }
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const b64url = (buf: Buffer) => buf.toString('base64url');
 /**
  * Requisições pela pilha de rede do Chromium (net.fetch): mesma DNS/proxy/IPv6
@@ -58,6 +62,8 @@ export class Spotify {
   private tokens: Tokens | null;
   private refreshing: Promise<void> | null = null;
   private loginInFlight: Promise<void> | null = null;
+  /** Último dispositivo que tocou: é nele que a música volta quando nada está ativo. */
+  lastDeviceId: string | null = null;
   private file = path.join(app.getPath('userData'), 'tokens.bin');
 
   constructor(private clientId: () => string) {
@@ -72,6 +78,10 @@ export class Spotify {
   get hasAllScopes() {
     const granted = new Set((this.tokens?.scope ?? '').split(' '));
     return SCOPES.split(' ').every((sc) => granted.has(sc));
+  }
+
+  get canLike() {
+    return this.isLoggedIn && (this.tokens?.scope ?? '').split(' ').includes(LIKE_SCOPE);
   }
 
   logout() {
@@ -101,7 +111,7 @@ export class Spotify {
       redirect_uri: REDIRECT_URI,
       code_challenge_method: 'S256',
       code_challenge: challenge,
-      scope: SCOPES,
+      scope: `${SCOPES} ${LIKE_SCOPE}`,
       state,
     }).toString();
 
@@ -241,6 +251,8 @@ export class Spotify {
     }
     if (res.status === 204 || res.status === 202) return null;
     if (!res.ok) throw new SpotifyError(res.status, await res.text());
+    // Os comandos de reprodução só precisam do status da resposta.
+    if (method !== 'GET') return null;
     const txt = await res.text();
     return txt ? JSON.parse(txt) : null;
   }
@@ -259,6 +271,7 @@ export class Spotify {
 
   async nowPlaying(): Promise<NowPlaying | null> {
     const j = await this.api('GET', '/me/player?additional_types=episode');
+    if (j?.device?.id) this.lastDeviceId = j.device.id;
     const item = j?.item;
     if (!item) return null;
     const isEpisode = item.type === 'episode';
@@ -381,6 +394,7 @@ export class Spotify {
       section: 'queue',
       offset,
       contextUri,
+      album: t.album?.uri?.startsWith('spotify:album:') ? { uri: t.album.uri, name: t.album.name } : null,
     });
 
     const items: LibraryItem[] = [];
@@ -390,18 +404,24 @@ export class Spotify {
     // anteriores: histórico local + recently-played, sem repetir e sem a atual
     const prevRaw: LibraryItem[] = [...localPrev];
     for (const h of recent?.items ?? []) if (h.track?.uri) prevRaw.push(track(h.track, -1, h.context?.uri ?? null));
-    const seenPrev = new Set<string>([cur?.uri]);
+    // a mesma música pode vir com outro uri (clipe, outra edição): compara nome e artista
+    const song = (name: string, artist: string) => `${name}|${artist}`.toLowerCase();
+    const songOf = (t: any) => song(t.name, (t.artists ?? []).map((a: any) => a.name).join(', ') || t.show?.name || '');
+    const seenPrev = new Set<string>(cur ? [songOf(cur)] : []);
     const prev: LibraryItem[] = [];
     for (const p of prevRaw) {
-      if (seenPrev.has(p.uri)) continue;
-      seenPrev.add(p.uri);
+      if (seenPrev.has(song(p.name, p.subtitle))) continue;
+      seenPrev.add(song(p.name, p.subtitle));
       prev.push(p);
       if (prev.length >= 8) break;
     }
     prev.forEach((p, i) => items.unshift({ ...p, section: 'queue', offset: -(i + 1), id: key(p.uri) }));
 
     // próximas
-    (q?.queue ?? []).slice(0, 15).forEach((t: any, i: number) => {
+    // com "repetir faixa" ligado, a API devolve a mesma música em toda a fila
+    const next: any[] = (q?.queue ?? []).slice(0, 15);
+    if (cur && next.every((t) => t?.uri && songOf(t) === songOf(cur))) next.length = 0;
+    next.forEach((t: any, i: number) => {
       if (t?.uri) items.push({ ...track(t, i + 1, ctxUri), id: key(t.uri) });
     });
 
@@ -426,18 +446,108 @@ export class Spotify {
     return { uri, kind, name };
   }
 
-  /** Tocar um item da fila: próximas = pular N vezes (mantém a fila); anteriores = tocar de novo no contexto. */
-  async playQueueItem(it: LibraryItem) {
-    const off = it.offset ?? 0;
+  /** Tocar um item da fila com o player ativo: próximas = pular N vezes (mantém a fila); anteriores = tocar no contexto. */
+  private async playQueueItem(it: LibraryItem) {
+    if (it.offset === undefined) return this.start(it); // veio da busca, não da fila
+    const off = it.offset;
     if (off > 0) {
       for (let i = 0; i < off; i++) await this.next();
       return;
     }
-    if (off === 0) return;
-    if (it.contextUri && !it.contextUri.endsWith(':collection')) {
-      try { return await this.playInContext(it.contextUri, it.uri); } catch { /* contexto inacessível: toca avulsa */ }
+    if (off === 0) return this.play();
+    await this.start(it);
+  }
+
+  /** Toca no dispositivo ativo. Devolve false se não houver nenhum. */
+  async playActive(item: LibraryItem, track?: TrackItem): Promise<boolean> {
+    const player = await this.api('GET', '/me/player');
+    if (!player?.device?.is_active) return false;
+    try {
+      await (item.kind === 'track' ? this.playQueueItem(item) : this.start(item, track));
+      return true;
+    } catch (e) {
+      if (e instanceof SpotifyError && e.status === 404) return false;
+      throw e;
     }
-    await this.api('PUT', '/me/player/play', { uris: [it.uri] });
+  }
+
+  private wakeSeq = 0;
+  /**
+   * Nada ativo: volta pro último dispositivo, senão pro Spotify deste computador.
+   * Se nenhum estiver aberto, `launch` abre o Spotify e a música começa quando ele aparecer.
+   */
+  async wakeAndPlay(item: LibraryItem, track: TrackItem | undefined, launch: (uri: string) => Promise<void>) {
+    const seq = ++this.wakeSeq;
+    const list = async (): Promise<any[]> =>
+      ((await this.api('GET', '/me/player/devices'))?.devices ?? []).filter((d: any) => d.id && !d.is_restricted);
+    const here = (d: any) => d.type === 'Computer' && String(d.name).toLowerCase() === os.hostname().toLowerCase();
+
+    const before = await list();
+    let dev = before.find((d) => d.is_active) ?? before.find((d) => d.id === this.lastDeviceId) ?? before.find(here);
+    if (!dev) {
+      const known = new Set(before.map((d) => d.id));
+      await launch(track?.uri ?? item.uri);
+      for (let i = 0; i < 40 && !dev; i++) {
+        await sleep(1000);
+        if (seq !== this.wakeSeq) return; // o usuário pediu outra música
+        const now = await list().catch(() => []);
+        dev = now.find(here) ?? now.find((d) => !known.has(d.id));
+      }
+      if (!dev) throw new SpotifyError(404, 'o Spotify não apareceu como dispositivo');
+    }
+
+    // logo depois de abrir, o dispositivo aparece na lista mas ainda recusa comandos
+    for (let i = 0; ; i++) {
+      try {
+        await this.start(item, track, dev.id);
+        this.lastDeviceId = dev.id;
+        return;
+      } catch (e) {
+        if (!(e instanceof SpotifyError) || ![404, 502, 503].includes(e.status) || i >= 5) throw e;
+        await sleep(1000);
+        if (seq !== this.wakeSeq) return;
+      }
+    }
+  }
+
+  /** Começa um álbum/playlist (na faixa escolhida, se houver) ou uma faixa da fila dentro do contexto dela. */
+  private async start(item: LibraryItem, track?: TrackItem, deviceId?: string) {
+    const url = `/me/player/play${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`;
+    if (item.kind !== 'track') {
+      return this.api('PUT', url, { context_uri: item.uri, ...(track ? { offset: { uri: track.uri } } : {}) });
+    }
+    if (item.contextUri && !item.contextUri.endsWith(':collection')) {
+      try {
+        return await this.api('PUT', url, { context_uri: item.contextUri, offset: { uri: item.uri } });
+      } catch (e) {
+        if (e instanceof SpotifyError && [404, 429, 502, 503].includes(e.status)) throw e;
+        // contexto inacessível: toca avulsa
+      }
+    }
+    return this.api('PUT', url, { uris: [item.uri] });
+  }
+
+  /** Busca no catálogo. Cada tipo vem com no máximo 10 resultados (limite da API). */
+  async search(query: string): Promise<LibraryItem[]> {
+    const params = new URLSearchParams({ q: query, type: 'track,album', limit: '10' });
+    const j = await this.api('GET', `/search?${params}`);
+    const names = (list: any[]) => (list ?? []).map((a) => a.name).join(', ');
+    const tracks: LibraryItem[] = (j?.tracks?.items ?? []).filter((t: any) => t?.uri).map((t: any) => ({
+      id: t.uri, uri: t.uri, kind: 'track', name: t.name, subtitle: names(t.artists), cover: pickImage(t.album?.images),
+      contextUri: t.album?.uri ?? null, // depois dela, segue o álbum
+      album: t.album?.uri ? { uri: t.album.uri, name: t.album.name } : null,
+    }));
+    const albums: LibraryItem[] = (j?.albums?.items ?? []).filter((a: any) => a?.uri).map((a: any) => ({
+      id: a.id, uri: a.uri, kind: 'album', name: a.name, cover: pickImage(a.images),
+      subtitle: ['Álbum', names(a.artists), String(a.release_date ?? '').slice(0, 4)].filter(Boolean).join(' • '),
+    }));
+    // as músicas primeiro; a mesma faixa costuma vir repetida em edições diferentes
+    const seen = new Set<string>();
+    const unique = tracks.filter((t) => {
+      const key = `${t.name}|${t.subtitle}`.toLowerCase();
+      return seen.has(key) ? false : (seen.add(key), true);
+    });
+    return [...unique.slice(0, 7), ...albums.slice(0, 6)];
   }
 
   async tracks(item: LibraryItem): Promise<TrackItem[]> {
@@ -462,23 +572,15 @@ export class Spotify {
     }));
   }
 
-  /** Toca uma faixa dentro do contexto (álbum/playlist). Se não houver dispositivo ativo, acorda o primeiro disponível. */
-  async playInContext(contextUri: string, trackUri: string) {
-    const body = { context_uri: contextUri, offset: { uri: trackUri } };
-    try {
-      await this.api('PUT', '/me/player/play', body);
-    } catch (e) {
-      if (!(e instanceof SpotifyError) || e.status !== 404) throw e;
-      const { devices = [] } = (await this.api('GET', '/me/player/devices')) ?? {};
-      const dev = devices.find((d: any) => !d.is_restricted);
-      if (!dev) throw e;
-      await this.api('PUT', `/me/player/play?device_id=${dev.id}`, body);
-    }
+  async isLiked(uri: string): Promise<boolean> {
+    return !!(await this.api('GET', `/me/library/contains?uris=${encodeURIComponent(uri)}`))?.[0];
   }
+  like(uri: string, on: boolean) { return this.api(on ? 'PUT' : 'DELETE', `/me/library?uris=${encodeURIComponent(uri)}`); }
 
   next() { return this.api('POST', '/me/player/next'); }
   prev() { return this.api('POST', '/me/player/previous'); }
   play() { return this.api('PUT', '/me/player/play'); }
+  seek(ms: number) { return this.api('PUT', `/me/player/seek?position_ms=${Math.max(0, Math.round(ms))}`); }
   pause() { return this.api('PUT', '/me/player/pause'); }
 }
 

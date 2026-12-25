@@ -1,0 +1,8 @@
+{
+  "uuid": "leitao-music@whoami.dev",
+  "name": "Leitão Music",
+  "description": "Entrega ao Leitão Music uma miniatura borrada do que está atrás do painel.",
+  "url": "https://github.com/DanAntunesDev/leitao-music",
+  "version": 4,
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"]
+}

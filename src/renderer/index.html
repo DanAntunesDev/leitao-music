@@ -17,8 +17,12 @@
       <div class="bg-vignette"></div>
     </div>
 
+    <!-- o que está atrás, desfocado (o estilo vem das configurações) -->
+    <div id="backdrop"><div class="shot"></div><div class="shot led"></div><div class="tint"></div></div>
+
     <div id="tabs"></div>
     <div id="ctx"></div>
+    <div id="search"><input type="text" placeholder="Música, álbum ou artista" maxlength="80" spellcheck="false" autocomplete="off" /></div>
 
     <div id="deck"></div>
     <div id="labels"></div>
@@ -28,17 +32,12 @@
     <div id="album-head"><div class="nw"><span class="name"></span><i class="line"></i></div></div>
     <div id="tracks"><div id="tracks-inner"></div></div>
 
-    <div id="scroll"><i></i></div>
-
     <div id="np">
-      <span class="eq"><i></i><i></i><i></i></span>
-      <span class="np-text"></span>
+      <div class="np-line"><span class="eq"><i></i><i></i><i></i></span><span class="np-text"></span><button class="like" aria-label="Curtir" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3.5 15.4 3.5 9.3A4.6 4.6 0 0 1 12 6.8a4.6 4.6 0 0 1 8.5 2.5c0 6.1-8.5 11.2-8.5 11.2Z"/></svg></button></div>
+      <div class="np-bar"><div class="bar"><i></i></div><span class="time"></span></div>
     </div>
 
-    <div id="hints">
-      <div class="hint"><span class="h-select">Abrir</span><i class="pad pad-x"></i></div>
-      <div class="hint"><span class="h-cancel">Fechar</span><i class="pad pad-o"></i></div>
-    </div>
+    <div id="chooser"><div class="s">Tocar em</div><div class="opts"></div></div>
 
     <div id="toast"></div>
   </div>

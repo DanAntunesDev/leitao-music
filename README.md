@@ -3,7 +3,8 @@
 Overlay de música estilo console (PS5/PSP) para **Linux e Windows**, integrado ao Spotify.
 
 - **Escuta o Spotify:** trocou de música (no app do Spotify, no celular, onde for), o Leitão aparece sozinho, a pilha de capas desliza até o álbum que está tocando e mostra a faixa nova. Depois de alguns segundos ele some. Nesse modo ele não rouba o foco e os cliques passam direto.
-- **Abrir pra escolher música:** a tela vira uma matriz de pontos de LED com o que está atrás. Na borda aparece a pilha de capas da sua biblioteca. Selecione um álbum ou playlist e escolha a faixa.
+- **Abrir pra escolher música:** na borda aparece a pilha de capas, com o fundo suavemente desfocado. Clique na capa pra tocar ou no nome pra ver as faixas do álbum e escolher uma. Também dá pra usar a tela toda, com o fundo em matriz de pontos de LED.
+- **Toca mesmo com tudo fechado:** sem nada ativo, volta pro último dispositivo do Spotify ou abre o Spotify já na música. Com o YouTube Music cadastrado, pergunta onde tocar.
 
 ## Instalar
 
@@ -30,38 +31,45 @@ Se algo falhar: bandeja → **Ver log** (`~/.config/leitao-music/leitao-music.lo
 |---|---|---|---|
 | Abrir / fechar | `Ctrl+Alt+M` ou encostar o mouse na borda | ícone da bandeja | — |
 | Navegar | ↑ ↓ | roda | D-pad / analógico |
-| Abrir álbum / tocar faixa | Enter | clique | ✕ / A |
-| Voltar / fechar | Esc | clique no vazio | ○ / B |
+| Tocar a música, o álbum ou a playlist (e abrir a lista) | — | clique na capa | — |
+| Só abrir a lista, sem tocar | `O` | clique no nome | △ / Y |
+| Abrir álbum / tocar faixa | Enter | clique na faixa | ✕ / A |
+| Voltar | Esc | — | ○ / B |
+| Fechar | Esc | clique fora | ○ / B |
+| Buscar música, álbum ou playlist sua | `/` ou `Ctrl+F` | aba Buscar | — |
+| Avançar / voltar na música | `Shift` + → ← | clique na barra de progresso | — |
+| Curtir a música que está tocando | `L` | coração ao lado do nome | □ / X |
 | Play/pause | Espaço | — | Options |
 | Anterior / próxima | ← → | — | D-pad ← → |
 
 Se a animação automática estiver na tela, o atalho ou o hover transformam ela no modo interativo.
 
-## Configurações (bandeja)
+## Configurações
 
-- Posição: esquerda ou direita × topo, centro ou baixo
-- Monitor
-- Fundo: matriz de pontos ou transparente
-- Tamanho
-- **Ao trocar de música:** completo, discreto (só as capas) ou desligado, e quanto tempo fica na tela
-- Hover na borda
-- Iniciar com o sistema
+`Ctrl+Alt+,` de qualquer lugar, `Ctrl+,` com o painel aberto ou bandeja → **Configurações…**
 
-O atalho fica em `config.json` (`"shortcut"`).
+- **Geral:** iniciar com o sistema, abrir pela borda, o que acontece quando a música troca, fila e abas
+- **Aparência:** estilo e intensidade do fundo desfocado, posição, monitor, tamanho e área. Dá pra deixar o painel aberto ao lado e ver as mudanças na hora
+- **Atalhos:** todos os atalhos, com explicação. Dá pra desligar cada um e trocar a combinação que abre o painel
+- **Contas:** Spotify, YouTube Music e a chave do YouTube
 
 ## Linux / Wayland
 
-O app roda via XWayland. No Ubuntu com Wayland o atalho global e o hover na borda podem não funcionar quando o foco está num app Wayland nativo. A animação automática funciona normalmente. Para abrir por atalho, crie um atalho personalizado no GNOME com o comando:
+O app roda via XWayland. No GNOME ele cria sozinho o atalho `Ctrl+Alt+M` em Configurações → Teclado → Atalhos personalizados. O hover na borda pode não funcionar quando o mouse está sobre um app Wayland nativo. Em outros ambientes Wayland, crie um atalho com o comando:
 
 ```bash
-leitao-music --toggle                       # instalado pelo .deb
-/caminho/LeitaoMusic-1.0.0-x86_64.AppImage --toggle
+leitao-music --toggle
 ```
+
+### Fundo desfocado no GNOME
+
+No Wayland um app não enxerga o que está atrás da própria janela, então o Leitão instala uma extensão pequena do GNOME na primeira vez que abre. Saia da sessão e entre de novo pra ativar. Ela só entrega ao app uma miniatura (1/10 do tamanho) da área do painel. Dá pra desligar na bandeja; sem ela, o painel fica transparente. No X11 e no Windows não precisa de nada.
 
 ## Desenvolvimento
 
 ```bash
 npm install
+npm run dev             # abre e aplica as mudanças sozinho enquanto você edita (Linux e Windows)
 npm start               # build + abre
 npm run dist:linux      # AppImage + .deb
 npm run dist:win        # .exe (instalador + portátil); no Linux o instalador precisa de Wine, o portátil não
@@ -78,7 +86,10 @@ git tag v1.0.0 && git push --tags
 ```
 src/main/main.ts        overlay, escuta do Spotify, modo automático, atalho, bandeja, log
 src/main/spotify.ts     OAuth PKCE + Web API (biblioteca, faixas, player)
-src/renderer/           UI: pilha de capas, lista de faixas, fundo em matriz, gamepad
+src/main/ytmusic.ts     abrir músicas no YouTube Music
+src/main/gnome.ts       ponte com a extensão do GNOME (fundo borrado no Wayland)
+assets/gnome-extension/ a extensão
+src/renderer/           UI: pilha de capas, lista de faixas, fundo borrado, matriz, gamepad
 scripts/after-pack.cjs  ícone/metadados no .exe
 assets/                 ícones (gerados), bandeja
 ```
